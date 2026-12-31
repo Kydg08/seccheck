@@ -1,0 +1,61 @@
+name: Windows exe 배포
+
+# Actions 탭에서 직접 실행한다. 버전은 seccheck/__init__.py를 따른다.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write # Releases에 올리기 위해 필요
+
+jobs:
+  exe:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: 테스트
+        run: python -m unittest discover -s tests
+      - name: exe 만들기
+        run: |
+          pip install pyinstaller==6.22.3
+          pyinstaller --onefile --console --name seccheck --paths . packaging/exe_entry.py
+      - name: exe 확인 (폴더, 웹, DB 내려받기, 보고서)
+        run: |
+          exe="$PWD/dist/seccheck.exe"
+          mkdir "$RUNNER_TEMP/my site"
+          cd "$RUNNER_TEMP"
+          "$exe" --version
+          echo 'eval(x)' > "my site/a.py"
+          code=0; "$exe" code "my site" --no-deps || code=$?
+          test "$code" = 1
+          echo '{"dependencies": {"lodash": "4.17.15"}}' > "my site/package.json"
+          "$exe" update-db --only npm
+          "$exe" code "my site" --json r.json || true
+          grep -q "lodash 4.17.15" r.json
+          code=0; "$exe" pypi.org --no-open || code=$?
+          test "$code" -le 1
+          ls ~/seccheck-reports/*.html
+      - name: Releases에 올리기
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="v$(python -c 'import seccheck; print(seccheck.__version__)')"
+          cd dist
+          sha256sum seccheck.exe | tee seccheck.exe.sha256
+          {
+            echo "Python 설치 없이 실행되는 Windows용 파일입니다. \`seccheck.exe\`를 받아 더블클릭하세요."
+            echo
+            echo "코드 서명이 없어 Windows가 경고를 띄울 수 있습니다. 받은 파일이 아래 값과 같은지 확인할 수 있습니다."
+            echo
+            echo "SHA-256: \`$(cut -d' ' -f1 seccheck.exe.sha256)\`"
+          } > notes.md
+          gh release create "$version" seccheck.exe seccheck.exe.sha256 --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "seccheck $version" --notes-file notes.md

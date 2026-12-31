@@ -9,6 +9,16 @@
 
 ## 가장 쉬운 방법
 
+### Windows: 설치 없이 실행
+
+1. [Releases](https://github.com/Kydg08/seccheck/releases/latest)에서 `seccheck.exe`를 받아 더블클릭합니다.
+2. 웹 주소를 입력하거나 폴더를 창에 끌어다 놓고 Enter를 누릅니다. 폴더를 exe 위에 바로 끌어다 놓아도 됩니다.
+
+> 코드 서명이 없어 "Windows의 PC 보호" 창이 뜰 수 있습니다. 이 저장소의 Releases에서 받은 파일이 맞는지 확인한 뒤
+> **추가 정보 → 실행**을 누르세요. PowerShell에서 `Get-FileHash seccheck.exe`로 나온 값을 Releases의 SHA-256과 비교하면 됩니다.
+
+### Python으로 실행
+
 1. [Python](https://www.python.org/downloads/) 3.11 이상을 설치합니다.
 2. 이 저장소를 받아(초록색 **Code → Download ZIP**) 압축을 풉니다.
 3. **Windows**는 `start.bat`, **macOS**는 `start.command`를 더블클릭합니다.
@@ -140,7 +150,7 @@ python -m seccheck code ./내프로젝트 --html report.html --json report.json
 
 ### 현재 상태 (2026-12-31)
 
-v0.4.0 완성 (간단 실행 추가). 테스트 52개 모두 통과.
+v0.5.0 완성 (Windows exe 추가). 테스트 52개 모두 통과.
 
 ```bash
 python -m unittest discover -s tests   # 인터넷과 실제 DB 없이 몇 초 안에 끝남
@@ -153,6 +163,7 @@ python -m unittest discover -s tests   # 인터넷과 실제 DB 없이 몇 초 �
 | `seccheck/cli.py` | 명령줄, 종료 코드 |
 | `seccheck/quick.py` | 간단 실행: 대상 종류 판별, DB 자동 준비, 보고서 저장 |
 | `start.bat`, `start.command` | 더블클릭 실행 파일 |
+| `packaging/exe_entry.py` | Windows exe의 시작점 |
 | `seccheck/source.py` | 폴더 탐색, 파일별 점검 연결 |
 | `seccheck/deps.py` | 의존성 파일 해석, DB 대조 |
 | `seccheck/osvdb.py` | OSV DB 내려받기·저장·조회, 심각도, 안전한 버전 계산 |
@@ -164,7 +175,7 @@ python -m unittest discover -s tests   # 인터넷과 실제 DB 없이 몇 초 �
 | `seccheck/secrets.py` | 비밀키 패턴 |
 | `seccheck/web.py` | 웹사이트 수동 점검 |
 | `seccheck/report.py` | 터미널·JSON·HTML 출력 |
-| `.github/workflows/` | 테스트(`test.yml`), 정기 점검(`scan.yml`, 실행기는 `.github/scheduled_scan.py`) |
+| `.github/workflows/` | 테스트(`test.yml`), 정기 점검(`scan.yml`, 실행기는 `.github/scheduled_scan.py`), exe 배포(`release.yml`) |
 
 ### 정해 둔 것과 이유
 
@@ -184,6 +195,11 @@ python -m unittest discover -s tests   # 인터넷과 실제 DB 없이 몇 초 �
   `beta.5.1`과 `beta.5.4`처럼 시험판 번호가 두 단계인 드문 경우에만 다르다.
 - NuGet, Go, Rust는 공식 도구와 비교하지 않고 단위 테스트와 예제로만 확인
 - 인증서: 로컬 TLS 서버로 신뢰 불가·만료 임박 두 경우 모두 확인
+
+### 새 exe 배포하기
+
+1. `pyproject.toml`과 `seccheck/__init__.py`의 버전을 올려 `main`에 올립니다.
+2. **Actions → Windows exe 배포 → Run workflow**를 누릅니다. 테스트와 exe 확인을 통과해야 Releases에 올라갑니다.
 
 ### 다음에 할 만한 일
 
