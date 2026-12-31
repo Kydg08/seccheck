@@ -1,0 +1,47 @@
+name: 정기 보안 점검
+
+# 점검할 주소는 저장소 Secret 'SITES'에 한 줄에 하나씩 넣는다.
+# 공개 저장소의 로그와 첨부 파일은 누구나 볼 수 있으므로, 공개 상태에서는 건수만 남긴다.
+on:
+  schedule:
+    - cron: "17 18 * * 0" # 매주 월요일 03:17 (한국 시간)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SITES: ${{ secrets.SITES }}
+    steps:
+      - name: 점검 대상 확인
+        id: sites
+        run: |
+          if [ -n "$SITES" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Secret 'SITES'가 없어 점검하지 않았습니다. README의 '정기 자동 점검'을 보세요."
+          fi
+      - uses: actions/checkout@v6
+        if: steps.sites.outputs.ready
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        if: steps.sites.outputs.ready
+        with:
+          python-version: "3.13"
+      - name: 점검
+        if: steps.sites.outputs.ready
+        run: |
+          python -m seccheck update-db --only npm
+          python .github/scheduled_scan.py "$RUNNER_TEMP"
+      - name: 보고서 저장 (비공개 저장소만)
+        if: always() && steps.sites.outputs.ready && github.event.repository.private
+        uses: actions/upload-artifact@v6
+        with:
+          name: seccheck-report
+          path: ${{ runner.temp }}/report.html
+          retention-days: 30

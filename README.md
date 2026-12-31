@@ -81,6 +81,19 @@ python -m seccheck code ./내프로젝트 --html report.html --json report.json
 
 오탐인 줄에는 `seccheck: ignore` 주석을 달면 제외되고, 제외된 건수가 결과에 표시됩니다.
 
+## 정기 자동 점검 (GitHub Actions)
+
+매주 월요일 새벽(한국 시간)에 사이트를 자동으로 점검합니다. 켜려면 한 번만 설정하면 됩니다.
+
+1. 저장소의 **Settings → Secrets and variables → Actions → New repository secret**
+2. Name은 `SITES`, Secret에는 점검할 주소를 한 줄에 하나씩 입력
+3. **Actions → 정기 보안 점검 → Run workflow**로 바로 실행해 확인
+
+- `높음` 이상이 나오거나 검사가 불완전하면 실행이 실패로 표시됩니다.
+- 공개 저장소의 실행 기록은 누구나 볼 수 있어, 주소와 취약점 내용은 빼고 건수만 남깁니다.
+  비공개 저장소에서는 전체 보고서(`seccheck-report`)도 첨부됩니다.
+- 60일 동안 저장소에 활동이 없으면 GitHub가 공개 저장소의 정기 실행을 끕니다. Actions 탭에서 다시 켤 수 있습니다.
+
 ## 한계
 
 - "발견된 문제 없음"은 **검사한 범위**에서 없다는 뜻입니다. 로그인·권한 같은 업무 로직의 결함은 찾지 못합니다.
@@ -116,6 +129,7 @@ python -m unittest discover -s tests   # 인터넷과 실제 DB 없이 몇 초 �
 | `seccheck/secrets.py` | 비밀키 패턴 |
 | `seccheck/web.py` | 웹사이트 수동 점검 |
 | `seccheck/report.py` | 터미널·JSON·HTML 출력 |
+| `.github/workflows/` | 테스트(`test.yml`), 정기 점검(`scan.yml`, 실행기는 `.github/scheduled_scan.py`) |
 
 ### 정해 둔 것과 이유
 
@@ -138,7 +152,6 @@ python -m unittest discover -s tests   # 인터넷과 실제 DB 없이 몇 초 �
 
 ### 다음에 할 만한 일
 
-- [ ] GitHub Actions로 정기 점검
 - [ ] Rust 코드 규칙, Dart·Elixir·Swift 의존성
 - [ ] 생태계 추가 방법: `versions.VERSION_KEYS`에 버전 비교 함수 등록 → `deps.py`의 `_LOCKS`나 `_MANIFESTS`에
       파일 해석기 등록 → `tests/`에 테스트 추가. DB 내려받기는 자동으로 따라온다.
