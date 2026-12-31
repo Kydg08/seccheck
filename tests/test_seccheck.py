@@ -736,7 +736,7 @@ class WebScan(Base):
         self.assertIn("/away", result.errors[0])
         self.assertTrue(any(c.startswith("화면 3개") for c in result.checked))
         listing = self.tmp / "s.txt"
-        listing.write_text("a.example /admin.html /x#y  # 메모\n")
+        listing.write_text("a.example /admin.html /x#y  # 메모\n", encoding="utf-8")
         self.assertEqual(cli._read_list(listing), [("a.example", ["/admin.html", "/x#y"])])
 
     def test_local_address_without_https_is_only_a_notice(self):
@@ -771,12 +771,12 @@ class WebScan(Base):
 
     def test_many_sites(self):
         listing = self.tmp / "sites.txt"
-        listing.write_text(f"# 목록\n{self.url}/\n\n{self.url}/away  # 실패하는 곳\n{self.url}/\n")
+        listing.write_text(f"# 목록\n{self.url}/\n\n{self.url}/away  # 실패하는 곳\n{self.url}/\n", encoding="utf-8")
         out = self.tmp / "r.json"
         with contextlib.redirect_stdout(io.StringIO()) as text:
             code = cli.main(["--db", str(self.db), "web", "--list", str(listing), "--json", str(out), "--html", str(self.tmp / "r.html")])
         self.assertEqual(code, 2)  # 높음은 없지만 한 곳을 점검하지 못했다
-        data = json.loads(out.read_text())
+        data = json.loads(out.read_text(encoding="utf-8"))
         # 중복은 한 번만, 한 곳이 실패해도 나머지는 점검한다.
         self.assertEqual([r["target"] for r in data["reports"]], [self.url + "/", self.url + "/away"])
         self.assertTrue(data["reports"][0]["findings"])
