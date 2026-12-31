@@ -19,7 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 from . import deps
 from .model import Finding, Report
@@ -104,8 +104,23 @@ def get(url: str) -> Response:
     return _get_once(url)
 
 
+def _ascii_url(url: str) -> str:
+    """한글 도메인과 경로를 실제 요청에 쓰는 표기로 바꾼다."""
+    if url.isascii():
+        return url
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").encode("idna").decode()
+        port = f":{parts.port}" if parts.port else ""
+    except ValueError as exc:
+        raise WebError(f"{url} 은 올바른 주소가 아닙니다. http:// 또는 https:// 주소를 입력하세요.") from exc
+    path, query = (quote(p, safe="/%:=&?~+!$,;'@()*[]") for p in (parts.path, parts.query))
+    return urlunsplit((parts.scheme, host + port, path, query, ""))
+
+
 def _get_once(url: str) -> Response:
     """리다이렉트는 따라가지 않고 그대로 돌려준다."""
+    url = _ascii_url(url)
     request = urllib.request.Request(url, headers={"User-Agent": "seccheck (passive scan)"}, method="GET")
     try:
         with _opener.open(request, timeout=TIMEOUT) as r:

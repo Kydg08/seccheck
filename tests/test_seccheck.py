@@ -667,6 +667,12 @@ class WebScan(Base):
             web.get(self.url)
         self.assertEqual(once.call_count, 2)
 
+    def test_korean_address(self):
+        self.assertEqual(web._ascii_url("https://한글.kr:8443/소개?q=가"), "https://xn--bj0bj06e.kr:8443/%EC%86%8C%EA%B0%9C?q=%EA%B0%80")
+        self.assertEqual(web._ascii_url("https://a.example/x%20y"), "https://a.example/x%20y")
+        web.scan(self.url + "/", self.db, paths=["/소개"])
+        self.assertIn(("GET", "/%EC%86%8C%EA%B0%9C"), Site.log)
+
     def test_extra_pages(self):
         result = web.scan(self.url + "/", self.db, paths=["/admin.html", "admin.html", "/away", "//evil.example/x"])
         self.assertIn(("GET", "/admin.html"), Site.log)

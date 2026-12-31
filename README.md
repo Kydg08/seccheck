@@ -122,7 +122,7 @@ python -m seccheck code ./내프로젝트 --html report.html --json report.json
 
 ### 현재 상태 (2026-12-31)
 
-v0.3.0 완성 (점검 정확도 개선 8건). 테스트 47개 모두 통과.
+v0.3.0 완성 (점검 정확도 개선 8건). 테스트 48개 모두 통과.
 
 ```bash
 python -m unittest discover -s tests   # 인터넷과 실제 DB 없이 몇 초 안에 끝남
