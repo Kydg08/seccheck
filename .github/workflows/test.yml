@@ -9,10 +9,12 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
+      fail-fast: false
       matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
         python: ["3.11", "3.13"]
     steps:
       - uses: actions/checkout@v6
@@ -22,3 +24,22 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m unittest discover -s tests
+      # 더블클릭 실행 파일이 실제로 도는지 확인한다. 종료 코드 0과 1은 점검이 끝났다는 뜻이다.
+      - name: start.bat
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          mkdir "%RUNNER_TEMP%\my site"
+          echo eval(x)> "%RUNNER_TEMP%\my site\a.py"
+          cd /d "%RUNNER_TEMP%"
+          call "%GITHUB_WORKSPACE%\start.bat" code "%RUNNER_TEMP%\my site" --no-deps
+          if not %ERRORLEVEL%==1 exit /b 1
+          exit /b 0
+      - name: start.command
+        if: runner.os != 'Windows'
+        run: |
+          mkdir "$RUNNER_TEMP/my site"
+          echo 'eval(x)' > "$RUNNER_TEMP/my site/a.py"
+          cd "$RUNNER_TEMP"
+          code=0; "$GITHUB_WORKSPACE/start.command" code "$RUNNER_TEMP/my site" --no-deps || code=$?
+          test "$code" = 1

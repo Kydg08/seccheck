@@ -11,8 +11,11 @@ import re
 import sys
 from pathlib import Path
 
-from . import __version__, osvdb, report as output, source, web
+from . import __version__, osvdb, quick, report as output, source, web
 from .model import SEVERITIES, Report, severity_rank
+
+
+COMMANDS = ("check", "update-db", "code", "web")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -22,6 +25,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--db", type=Path, default=osvdb.default_path(), help="취약점 DB 파일 위치")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    check = sub.add_parser("check", help="간단 실행: 주소나 폴더를 넣으면 알아서 점검 (check는 생략 가능)")
+    check.add_argument("targets", nargs="+", metavar="주소나_폴더")
+    check.add_argument("--owned", action="store_true", help="본인 사이트일 때만: 노출 파일까지 확인")
+    check.add_argument("--no-open", action="store_true", help="보고서를 브라우저로 열지 않기")
 
     update = sub.add_parser("update-db", help="알려진 취약점 DB 내려받기/갱신")
     update.add_argument("--only", choices=osvdb.ECOSYSTEMS, nargs="+", help="고른 생태계만 갱신")
@@ -57,12 +65,42 @@ def _read_list(path: Path) -> list[tuple[str, list[str]]]:
     return [(words[0], words[1:]) for words in lines if words]
 
 
+def _show(results: list[Report]) -> None:
+    try:
+        print(output.to_text(results, color=sys.stdout.isatty()), flush=True)
+    except BrokenPipeError:  # 'seccheck ... | head'
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+
+
+def _check(targets: list[str], db: Path, owned: bool, open_browser: bool) -> int:
+    try:
+        results = quick.run(targets, db, owned)
+        _show(results)
+        print(f"\n보고서: {quick.save_report(results, open_browser)}")
+    except (OSError, ValueError) as exc:
+        print(f"오류: {exc}", file=sys.stderr)
+        return 2
+    return exit_code(results, "high")
+
+
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):  # Windows 한글 콘솔에서 출력이 깨지지 않게 한다.
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
+    argv = sys.argv[1:] if argv is None else argv
+    try:
+        if not argv and sys.stdin and sys.stdin.isatty():
+            targets, owned = quick.ask()
+            return _check(targets, osvdb.default_path(), owned, open_browser=True) if targets else 0
+    except (KeyboardInterrupt, EOFError):
+        print()
+        return 0
+    if argv and argv[0] not in COMMANDS and not argv[0].startswith("-"):
+        argv = ["check", *argv]
     args = _parser().parse_args(argv)
     try:
+        if args.command == "check":
+            return _check(args.targets, args.db, args.owned, open_browser=not args.no_open and sys.stdout.isatty())
         if args.command == "update-db":
             osvdb.update(args.db, args.only or osvdb.ECOSYSTEMS)
             return 0
@@ -82,8 +120,5 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError) as exc:
         print(f"오류: {exc}", file=sys.stderr)
         return 2
-    try:
-        print(output.to_text(results, color=sys.stdout.isatty()), flush=True)
-    except BrokenPipeError:  # 'seccheck ... | head'
-        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    _show(results)
     return exit_code(results, args.fail_on)

@@ -7,7 +7,25 @@
 - **여러 언어**: JS/TS, Python, PHP, Java/Kotlin, Go, Ruby, C#(.NET), Rust(의존성만)
 - **여러 사이트**: 주소나 폴더를 한 번에 여러 개 점검하고 전체 요약을 보여줍니다.
 
-## 사용법
+## 가장 쉬운 방법
+
+1. [Python](https://www.python.org/downloads/) 3.11 이상을 설치합니다.
+2. 이 저장소를 받아(초록색 **Code → Download ZIP**) 압축을 풉니다.
+3. **Windows**는 `start.bat`, **macOS**는 `start.command`를 더블클릭합니다.
+4. 웹 주소를 입력하거나 폴더를 창에 끌어다 놓고 Enter를 누릅니다.
+
+취약점 DB는 없거나 오래됐을 때 자동으로 받고, 끝나면 보고서가 브라우저에서 열립니다.
+보고서는 홈 폴더의 `seccheck-reports`에 쌓입니다. Windows에서는 폴더를 `start.bat` 위에 끌어다 놓아도 됩니다.
+
+> macOS가 "확인되지 않은 개발자"라며 막으면 터미널에서 `sh start.command`로 실행하세요.
+
+터미널에서도 주소나 폴더만 적으면 됩니다.
+
+```bash
+python -m seccheck 내사이트.example ./내프로젝트
+```
+
+## 자세한 사용법
 
 ```bash
 # 1. 취약점 DB 받기 (처음 한 번, 이후 주 1회 권장. 약 320MB를 받음)
@@ -122,7 +140,7 @@ python -m seccheck code ./내프로젝트 --html report.html --json report.json
 
 ### 현재 상태 (2026-12-31)
 
-v0.3.0 완성 (점검 정확도 개선 8건). 테스트 48개 모두 통과.
+v0.4.0 완성 (간단 실행 추가). 테스트 52개 모두 통과.
 
 ```bash
 python -m unittest discover -s tests   # 인터넷과 실제 DB 없이 몇 초 안에 끝남
@@ -133,6 +151,8 @@ python -m unittest discover -s tests   # 인터넷과 실제 DB 없이 몇 초 �
 | 파일 | 역할 |
 |---|---|
 | `seccheck/cli.py` | 명령줄, 종료 코드 |
+| `seccheck/quick.py` | 간단 실행: 대상 종류 판별, DB 자동 준비, 보고서 저장 |
+| `start.bat`, `start.command` | 더블클릭 실행 파일 |
 | `seccheck/source.py` | 폴더 탐색, 파일별 점검 연결 |
 | `seccheck/deps.py` | 의존성 파일 해석, DB 대조 |
 | `seccheck/osvdb.py` | OSV DB 내려받기·저장·조회, 심각도, 안전한 버전 계산 |

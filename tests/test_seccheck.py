@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
-from seccheck import cli, code_js, code_multi, code_py, deps, osvdb, report, secrets, source, web
+from seccheck import cli, code_js, code_multi, code_py, deps, osvdb, quick, report, secrets, source, web
 from seccheck.versions import match_affected, pep440_key, parse_constraints, semver_key, version_key
 
 ADVISORIES = {
@@ -574,6 +574,59 @@ class SourceScan(Base):
             self.assertEqual(cli.main(["--db", str(self.db), "code", str(self.root)]), 1)
             self.assertEqual(cli.main(["--db", str(self.db), "code", str(self.root), "--fail-on", "critical"]), 0)
         self.assertIn("a.py:1", out.getvalue())
+
+
+class Quick(Base):
+    def test_classify_and_split(self):
+        spaced = self.root / "내 프로젝트"
+        spaced.mkdir()
+        self.assertEqual(quick.classify(str(self.root)), self.root)
+        for url in ("example.com", "example.com/a", "http://x", "localhost:3000"):
+            self.assertEqual(quick.classify(url), url)
+        for bad in ("./없음", "C:\\없음", "오타", "/no/such.dir", str(self.write("a.txt", ""))):
+            with self.assertRaises(ValueError, msg=bad):
+                quick.classify(bad)
+        for line in (str(spaced), f'"{spaced}"', f"'{spaced}' "):
+            self.assertEqual(quick.split_targets(line), [str(spaced)])
+        self.assertEqual(quick.split_targets(str(spaced).replace(" ", "\\ ")), [str(spaced)])
+        self.assertEqual(quick.split_targets(f'a.example "{spaced}"'), ["a.example", str(spaced)])
+        self.assertEqual(quick.split_targets("  "), [])
+
+    def test_downloads_only_what_is_missing_or_old(self):
+        with mock.patch.object(osvdb, "update") as update:
+            quick.prepare_db(self.db, ("npm",), lambda _: None)
+            update.assert_not_called()
+            quick.prepare_db(self.db, ("npm", "Go"), lambda _: None)
+            self.assertEqual(update.call_args.args[1], ["Go"])
+            with mock.patch.object(osvdb.Database, "age_days", return_value=osvdb.STALE_DAYS):
+                quick.prepare_db(self.db, ("npm",), lambda _: None)
+            self.assertEqual(update.call_args.args[1], ["npm"])
+            update.side_effect = OSError("오프라인")
+            quick.prepare_db(self.tmp / "none.sqlite", ("npm",), lambda _: None)  # 실패해도 멈추지 않는다
+
+    def run_cli(self, *argv, answers=()):
+        reports = self.tmp / "reports"
+        with (
+            mock.patch.object(quick, "REPORT_DIR", reports), mock.patch.object(quick, "prepare_db"),
+            mock.patch.object(quick.webbrowser, "open") as browser, mock.patch("builtins.input", side_effect=answers),
+            mock.patch.object(osvdb, "default_path", return_value=self.db),
+            mock.patch.object(cli.sys, "stdin", mock.Mock(isatty=lambda: True)),
+            contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()),
+        ):  # fmt: skip
+            return cli.main(list(argv)), list(reports.glob("*.html")), browser.call_count
+
+    def test_folder_without_subcommand(self):
+        self.write("a.py", "eval(x)")
+        code, reports, opened = self.run_cli(str(self.root))
+        self.assertEqual((code, len(reports), opened), (1, 1, 0))
+        self.assertEqual([p.name for p in self.root.iterdir()], ["a.py"])  # 대상 폴더에는 쓰지 않는다
+        self.assertEqual(self.run_cli("오타")[0], 2)
+
+    def test_interactive(self):
+        self.write("a.py", "x = 1")
+        self.assertEqual(self.run_cli(answers=["오타", str(self.root)]), (0, mock.ANY, 1))
+        self.assertEqual(self.run_cli(answers=[""])[2], 0)
+        self.assertEqual(self.run_cli(answers=KeyboardInterrupt)[0], 0)
 
 
 class Site(BaseHTTPRequestHandler):
