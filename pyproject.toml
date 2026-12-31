@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "seccheck"
-version = "0.2.0"
+version = "0.3.0"
 description = "읽기 전용 보안 자동 점검기 (여러 언어의 소스와 웹사이트)"
 readme = "README.md"
 requires-python = ">=3.11"

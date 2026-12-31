@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import ast
+import re
 import warnings
+
+from .sqlparts import HOLE, only_binds_values
 
 # (규칙, 심각도, 제목, 해결, CWE)
 RULES = {
     "eval": ("high", "eval/exec에 변하는 값 전달", "ast.literal_eval이나 명시적 분기로 바꾸세요.", "CWE-95"),
     "shell": ("high", "셸 명령에 변하는 값 전달", "shell=True 없이 인자를 리스트로 넘기세요.", "CWE-78"),
     "sql": ("high", "문자열 조립으로 만든 SQL", "값은 execute()의 매개변수로 넘기세요.", "CWE-89"),
+    "sql-bound": ("medium", "SQL 일부를 변수로 조립 (값은 자리표시자로 전달)", "끼워 넣는 열·표 이름이 정해진 목록에서만 오는지 확인하세요.", "CWE-89"),
     "pickle": ("medium", "pickle/marshal 역직렬화", "외부 입력이라면 JSON 등 안전한 형식을 쓰세요.", "CWE-502"),
     "yaml": ("high", "안전하지 않은 yaml.load", "yaml.safe_load를 쓰세요.", "CWE-502"),
     "tls": ("high", "TLS 인증서 검증 끔", "verify=False를 제거하세요.", "CWE-295"),
@@ -56,6 +60,33 @@ def _built_string(node: ast.AST) -> bool:
     return isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format"
 
 
+def _sql_parts(node: ast.AST) -> list:
+    """조립한 문자열을 고정 부분과 끼워 넣은 부분으로 나눈다."""
+    if isinstance(node, ast.Constant):
+        return [str(node.value)]
+    if isinstance(node, ast.JoinedStr):
+        return [p for v in node.values for p in _sql_parts(v)]
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _sql_parts(node.left) + _sql_parts(node.right)
+    pattern, values = None, []
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+        pattern, template = r"%(?:\(\w+\))?[a-z]", node.left
+        values = node.right.elts if isinstance(node.right, ast.Tuple) else [node.right]
+    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format":
+        pattern, template, values = r"\{[^{}]*\}", node.func.value, node.args
+    if pattern and isinstance(template, ast.Constant) and isinstance(template.value, str):
+        texts = re.split(pattern, template.value)
+        out = [texts[0]]
+        for i, text in enumerate(texts[1:]):
+            out += [(HOLE, ast.unparse(values[i]) if i < len(values) else ""), text]
+        return out
+    return [(HOLE, ast.unparse(node.value if isinstance(node, ast.FormattedValue) else node))]
+
+
+def _sql_rule(node: ast.AST) -> str:
+    return "sql-bound" if only_binds_values(_sql_parts(node)) else "sql"
+
+
 def _is(node: ast.AST | None, value) -> bool:
     return isinstance(node, ast.Constant) and node.value is value
 
@@ -64,7 +95,7 @@ class _Visitor(ast.NodeVisitor):
     def __init__(self):
         self.hits: list[tuple[str, int]] = []
         self.aliases: dict[str, str] = {}
-        self.sql_vars: list[set[str]] = [set()]
+        self.sql_vars: list[dict[str, str]] = [{}]
 
     def hit(self, rule: str, node: ast.AST) -> None:
         self.hits.append((rule, node.lineno))
@@ -79,7 +110,7 @@ class _Visitor(ast.NodeVisitor):
             self.aliases[a.asname or a.name] = f"{node.module}.{a.name}"
 
     def _scope(self, node) -> None:
-        self.sql_vars.append(set())
+        self.sql_vars.append({})
         self.generic_visit(node)
         self.sql_vars.pop()
 
@@ -89,9 +120,9 @@ class _Visitor(ast.NodeVisitor):
         for target in node.targets:
             if isinstance(target, ast.Name):
                 if _built_string(node.value):
-                    self.sql_vars[-1].add(target.id)
+                    self.sql_vars[-1][target.id] = _sql_rule(node.value)
                 else:
-                    self.sql_vars[-1].discard(target.id)
+                    self.sql_vars[-1].pop(target.id, None)
                 if target.id == "DEBUG" and _is(node.value, True):
                     self.hit("debug", node)
                 if target.id == "ALLOWED_HOSTS" and isinstance(node.value, (ast.List, ast.Tuple)):
@@ -138,10 +169,12 @@ class _Visitor(ast.NodeVisitor):
                     self.hit("jwt", node)
 
         if last in ("execute", "executemany", "executescript", "raw", "text") and arg is not None:
-            tainted = isinstance(arg, ast.Name) and any(arg.id in scope for scope in self.sql_vars)
+            rule = _sql_rule(arg) if _built_string(arg) else None
+            if isinstance(arg, ast.Name):
+                rule = next((scope[arg.id] for scope in reversed(self.sql_vars) if arg.id in scope), None)
             sql_call = last.startswith("execute") or name == "sqlalchemy.text" or name.endswith(".objects.raw")
-            if sql_call and (tainted or _built_string(arg)):
-                self.hit("sql", node)
+            if sql_call and rule:
+                self.hit(rule, node)
         if _is(kw.get("verify"), False) and name.partition(".")[0] in ("requests", "httpx", "?", "session", "client"):
             self.hit("tls", node)
         if name == "ssl._create_unverified_context":

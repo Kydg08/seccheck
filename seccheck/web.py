@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime as dt
 import http.client
+import ipaddress
 import re
 import socket
 import ssl
@@ -29,6 +30,8 @@ MAX_SCRIPTS = 10
 MAX_REDIRECTS = 5
 DELAY = 0.3
 MAX_SITES_AT_ONCE = 4
+RETRY_DELAY = 2
+HSTS_MIN = 15552000  # 180일
 
 BANNERS = [
     ("jquery", re.compile(r"jQuery (?:JavaScript Library )?v(\d+\.\d+\.\d+)")),
@@ -90,7 +93,19 @@ _opener = urllib.request.build_opener(_NoRedirect)
 
 
 def get(url: str) -> Response:
-    """GET 한 번. 리다이렉트는 따라가지 않고 그대로 돌려준다."""
+    """GET. 연결에 실패하거나 서버가 잠시 바쁘면 한 번만 더 시도한다."""
+    try:
+        response = _get_once(url)
+        if response.status not in (502, 503, 504):
+            return response
+    except WebError:
+        pass
+    time.sleep(RETRY_DELAY)
+    return _get_once(url)
+
+
+def _get_once(url: str) -> Response:
+    """리다이렉트는 따라가지 않고 그대로 돌려준다."""
     request = urllib.request.Request(url, headers={"User-Agent": "seccheck (passive scan)"}, method="GET")
     try:
         with _opener.open(request, timeout=TIMEOUT) as r:
@@ -108,6 +123,15 @@ def get(url: str) -> Response:
 
 def _site(url: str) -> str:
     return (urlsplit(url).hostname or "").removeprefix("www.")
+
+
+def _is_local(url: str) -> bool:
+    """공유기 안쪽이나 내 컴퓨터 주소. 이름을 조회하지 않고 주소 모양만 본다."""
+    host = urlsplit(url).hostname or ""
+    try:
+        return not ipaddress.ip_address(host).is_global
+    except ValueError:
+        return "." not in host or host.endswith((".local", ".lan", ".localhost", ".internal", ".home.arpa"))
 
 
 def fetch_page(url: str) -> Response:
@@ -131,7 +155,7 @@ class _Page(HTMLParser):
         self.scripts: list[tuple[str, bool]] = []
         self.insecure: list[str] = []
         self.http_forms: list[str] = []
-        self.csp = False
+        self.csp = ""
 
     def handle_starttag(self, tag, attrs):
         a = {k: v or "" for k, v in attrs}
@@ -143,31 +167,72 @@ class _Page(HTMLParser):
         if tag == "form" and a.get("action", "").lower().startswith("http://"):
             self.http_forms.append(a["action"])
         if tag == "meta" and a.get("http-equiv", "").lower() == "content-security-policy":
-            self.csp = True
+            self.csp = a.get("content", "")
 
 
 def _add(report: Report, rule, severity, title, location, fix, cwe, detail="") -> None:
     report.findings.append(Finding("web", rule, severity, title, location, detail, fix, cwe, confirmed=True))
 
 
-def check_headers(page: Response, meta_csp: bool, report: Report) -> None:
+def _csp_weakness(csp: str) -> str | None:
+    """스크립트 삽입을 막지 못하는 정책이면 이유를 돌려준다."""
+    rules: dict[str, list[str]] = {}
+    for part in csp.split(";"):
+        if words := part.lower().split():
+            rules.setdefault(words[0], words[1:])
+    sources = rules.get("script-src", rules.get("default-src"))
+    if sources is None:
+        return "script-src나 default-src가 없음"
+    guarded = any(s.startswith(("'nonce-", "'sha256-", "'sha384-", "'sha512-")) for s in sources)
+    if "'unsafe-inline'" in sources and not guarded:
+        return "스크립트에 'unsafe-inline' 허용"
+    if {"*", "http:", "https:", "data:"} & set(sources) and "'strict-dynamic'" not in sources:
+        return "아무 사이트의 스크립트나 허용"
+    return None
+
+
+def _blocks_framing(h: http.client.HTTPMessage, policies: list[str]) -> bool:
+    for policy in policies:
+        if m := re.search(r"(?i)(?:^|;)\s*frame-ancestors([^;]*)", policy):
+            # frame-ancestors가 있으면 브라우저는 X-Frame-Options를 무시한다.
+            return not {"*", "http:", "https:"} & set(m.group(1).lower().split())
+    return h.get("X-Frame-Options", "").strip().lower() in ("deny", "sameorigin")
+
+
+def check_headers(page: Response, meta_csp: str, report: Report) -> None:
     h, url = page.headers, page.url
-    csp = h.get("Content-Security-Policy", "")
-    if url.startswith("https:") and "Strict-Transport-Security" not in h:
-        _add(report, "hsts", "medium", "HSTS 헤더 없음", url,
-             "Strict-Transport-Security: max-age=31536000 추가", "CWE-319")  # fmt: skip
-    if not csp and not meta_csp:
+    header_policies = [p for value in h.get_all("Content-Security-Policy") or [] for p in value.split(",") if p.strip()]
+    policies = header_policies + ([meta_csp] if meta_csp else [])
+    hsts = h.get("Strict-Transport-Security")
+    if url.startswith("https:"):
+        fix = "Strict-Transport-Security: max-age=31536000 으로 설정하세요."
+        m = re.search(r'(?i)(?:^|;)\s*max-age\s*=\s*"?(\d+)', hsts or "")
+        if hsts is None:
+            _add(report, "hsts", "medium", "HSTS 헤더 없음", url, fix, "CWE-319")
+        elif not m or int(m.group(1)) == 0:
+            _add(report, "hsts", "medium", "HSTS가 꺼져 있음", url, fix, "CWE-319", hsts[:120])
+        elif int(m.group(1)) < HSTS_MIN:
+            _add(report, "hsts", "low", "HSTS 유지 기간이 짧음 (180일 미만)", url, fix, "CWE-319", hsts[:120])
+    # 정책이 여럿이면 모두 적용되므로 하나라도 튼튼하면 된다.
+    weak = [_csp_weakness(p) for p in policies]
+    if policies and all(weak):
+        _add(report, "csp-weak", "low", "콘텐츠 보안 정책(CSP)이 느슨함", url,
+             "script-src에 필요한 출처만 적고, 인라인 스크립트는 nonce나 해시로 허용하세요.", "CWE-693", weak[0])  # fmt: skip
+    if not policies:
         _add(report, "csp", "medium", "콘텐츠 보안 정책(CSP) 없음", url,
              "Content-Security-Policy를 추가해 XSS 피해를 줄이세요.", "CWE-693")  # fmt: skip
-    if "X-Frame-Options" not in h and "frame-ancestors" not in csp:
+    if not _blocks_framing(h, header_policies):
         _add(report, "clickjacking", "medium", "클릭재킹 방어 없음", url,
-             "X-Frame-Options: DENY 또는 CSP frame-ancestors 추가", "CWE-1021")  # fmt: skip
+             "X-Frame-Options: DENY 또는 CSP frame-ancestors로 허용할 곳만 적으세요.", "CWE-1021")  # fmt: skip
     if h.get("X-Content-Type-Options", "").lower() != "nosniff":
         _add(report, "nosniff", "low", "X-Content-Type-Options 없음", url,
              "X-Content-Type-Options: nosniff 추가", "CWE-693")  # fmt: skip
     if "Referrer-Policy" not in h:
         _add(report, "referrer", "low", "Referrer-Policy 없음", url,
              "Referrer-Policy: strict-origin-when-cross-origin 추가", "CWE-200")  # fmt: skip
+    elif h["Referrer-Policy"].split(",")[-1].strip().lower() in ("unsafe-url", "no-referrer-when-downgrade", ""):
+        _add(report, "referrer", "low", "Referrer-Policy가 느슨함", url,
+             "strict-origin-when-cross-origin으로 바꾸세요.", "CWE-200", h["Referrer-Policy"][:120])  # fmt: skip
     for name in ("Server", "X-Powered-By", "X-AspNet-Version"):
         value = h.get(name, "")
         if re.search(r"\d+\.\d+", value):
@@ -199,6 +264,9 @@ def detect_tech(page: Response, html: str, report: Report) -> None:
 
 def check_https(page: Response, report: Report) -> None:
     parts = urlsplit(page.url)
+    if parts.scheme == "http" and _is_local(page.url):
+        report.notices.append("내부망 주소라 HTTPS가 없는 것은 문제로 세지 않았습니다. 외부에 공개할 때는 HTTPS를 적용하세요.")
+        return
     if parts.scheme == "http":
         _add(report, "no-https", "high", "HTTPS를 쓰지 않음", page.url,
              "HTTPS를 적용하고 HTTP 요청을 HTTPS로 이동시키세요.", "CWE-319")  # fmt: skip
@@ -208,7 +276,7 @@ def check_https(page: Response, report: Report) -> None:
         try:
             r = get(plain)
         except (WebError, urllib.error.URLError):
-            report.checked.append("HTTP(80) 접속 불가 확인")
+            report.notices.append("HTTP(80) 주소가 응답하지 않아 HTTPS로 이동하는지는 확인하지 못했습니다.")
         else:
             target = urljoin(plain, r.headers.get("Location") or "")
             if not (300 <= r.status < 400 and target.startswith("https:")):
@@ -231,7 +299,7 @@ def check_https(page: Response, report: Report) -> None:
              "인증서를 갱신하고 자동 갱신을 설정하세요.", "CWE-298", f"만료일 {date}")  # fmt: skip
 
 
-def find_libraries(page: Response, parsed: _Page, report: Report) -> dict[deps.Package, list[str]]:
+def find_libraries(page: Response, parsed: _Page, report: Report, seen: dict[str, str]) -> dict[deps.Package, list[str]]:
     found: dict[deps.Package, list[str]] = {}
     unknown, fetched = 0, 0
     for src, has_integrity in parsed.scripts:
@@ -243,13 +311,15 @@ def find_libraries(page: Response, parsed: _Page, report: Report) -> dict[deps.P
         if external and package and not has_integrity:
             _add(report, "sri", "low", "외부 스크립트에 무결성(SRI) 검증 없음", url,
                  'integrity="sha384-..." 속성을 추가하세요.', "CWE-353")  # fmt: skip
-        if not package and not external and fetched < MAX_SCRIPTS:
-            fetched += 1
-            time.sleep(DELAY)
-            try:
-                head = get(url).body[:20000].decode("utf-8", "replace")
-            except (WebError, urllib.error.URLError):
-                head = ""
+        if not package and not external and (url in seen or fetched < MAX_SCRIPTS):
+            if url not in seen:
+                fetched += 1
+                time.sleep(DELAY)
+                try:
+                    seen[url] = get(url).body[:20000].decode("utf-8", "replace")
+                except (WebError, urllib.error.URLError):
+                    seen[url] = ""
+            head = seen[url]
             for name, banner in BANNERS:
                 if m := banner.search(head):
                     package = deps.Package("npm", name, m.group(1))
@@ -264,6 +334,7 @@ def find_libraries(page: Response, parsed: _Page, report: Report) -> dict[deps.P
 
 
 def check_exposed(page: Response, report: Report) -> None:
+    verified = 0
     for path, signature, severity, label in EXPOSED:
         time.sleep(DELAY)
         url = urljoin(page.url, path)
@@ -272,27 +343,66 @@ def check_exposed(page: Response, report: Report) -> None:
         except (WebError, urllib.error.URLError) as exc:
             report.errors.append(f"{path} 노출 여부를 확인하지 못했습니다: {exc}")
             continue
+        if r.status == 429 or r.status >= 500:
+            report.errors.append(f"{path} 노출 여부를 확인하지 못했습니다: 서버가 오류 {r.status}를 돌려줌")
+            continue
+        verified += 1
         # 없는 경로에도 200을 주는 서버가 있어 본문 형식까지 확인한다. 본문은 저장하지 않는다.
         if r.status == 200 and signature.search(r.body[:20000]):
             _add(report, "exposed-file", severity, f"{label} 공개 노출", url,
                  "접근을 차단하고, 담긴 비밀키를 모두 교체하세요.", "CWE-538")  # fmt: skip
-    report.checked.append(f"민감한 경로 {len(EXPOSED)}개의 노출 여부 확인")
+    failed = len(EXPOSED) - verified
+    tail = f" ({failed}개는 확인 실패)" if failed else ""
+    report.checked.append(f"민감한 경로 {len(EXPOSED)}개 중 {verified}개의 노출 여부 확인{tail}")
 
 
-def scan_many(urls: list[str], db_path: Path, owned: bool = False) -> list[Report]:
-    """여러 사이트를 동시에 점검한다. 한 곳이 실패해도 나머지는 계속한다."""
+def scan_many(sites: list[tuple[str, list[str]]], db_path: Path, owned: bool = False) -> list[Report]:
+    """[(주소, 추가 화면 경로)]를 동시에 점검한다. 한 곳이 실패해도 나머지는 계속한다."""
+    merged: dict[str, list[str]] = {}
+    for url, paths in sites:
+        merged.setdefault(url, []).extend(paths)
 
-    def one(url: str) -> Report:
+    def one(site: tuple[str, list[str]]) -> Report:
         try:
-            return scan(url, db_path, owned)
+            return scan(site[0], db_path, owned, site[1])
         except WebError as exc:
-            return Report(target=url, errors=[str(exc)])
+            return Report(target=site[0], errors=[str(exc)])
 
     with ThreadPoolExecutor(max_workers=MAX_SITES_AT_ONCE) as pool:
-        return list(pool.map(one, dict.fromkeys(urls)))
+        return list(pool.map(one, merged.items()))
 
 
-def scan(url: str, db_path: Path, owned: bool = False) -> Report:
+def check_page(page: Response, report: Report, seen: dict[str, str]) -> dict[deps.Package, list[str]]:
+    """화면 하나를 점검하고 찾은 라이브러리를 돌려준다."""
+    if page.status >= 400:
+        report.errors.append(f"{page.url}: 오류 {page.status}를 돌려줘 결과가 실제 화면과 다를 수 있습니다.")
+    parsed = _Page()
+    html = page.body.decode("utf-8", "replace")
+    parsed.feed(html)
+    detect_tech(page, html, report)
+    check_headers(page, parsed.csp, report)
+    if page.url.startswith("https:") and parsed.insecure:
+        _add(report, "mixed-content", "medium", f"HTTP로 불러오는 자원 {len(parsed.insecure)}개", page.url,
+             "https:// 주소로 바꾸세요.", "CWE-319", parsed.insecure[0][:160])  # fmt: skip
+    for action in parsed.http_forms:
+        if _is_local(action):
+            continue
+        _add(report, "insecure-form", "high", "폼이 HTTP로 전송됨", page.url,
+             "action 주소를 https://로 바꾸세요.", "CWE-319", action[:160])  # fmt: skip
+    return find_libraries(page, parsed, report, seen)
+
+
+def _merge_pages(findings: list[Finding]) -> list[Finding]:
+    """여러 화면에서 똑같이 나온 문제는 위치만 모아 하나로 합친다."""
+    merged: dict[tuple, Finding] = {}
+    for f in findings:
+        first = merged.setdefault((f.rule, f.severity, f.title, f.detail, f.fix), f)
+        if f.location not in first.location.split(", "):
+            first.location += f", {f.location}"
+    return list(merged.values())
+
+
+def scan(url: str, db_path: Path, owned: bool = False, paths: list[str] | tuple[str, ...] = ()) -> Report:
     if "://" not in url:
         url = f"https://{url}"
     parts = urlsplit(url)
@@ -302,32 +412,44 @@ def scan(url: str, db_path: Path, owned: bool = False) -> Report:
         raise WebError("주소에 아이디나 비밀번호를 넣지 마세요.")
     report = Report(target=url)
     try:
-        page = fetch_page(url)
+        main = fetch_page(url)
     except urllib.error.URLError as exc:
         _add(report, "bad-certificate", "high", "TLS 인증서를 신뢰할 수 없음", url,
              "유효한 인증서로 교체하세요.", "CWE-295", str(exc.reason)[:200])  # fmt: skip
         report.errors.append("인증서 오류로 나머지 웹 점검을 진행하지 못했습니다.")
         return report
-    if page.status >= 400:
-        report.errors.append(f"페이지가 오류 {page.status}를 돌려줘 결과가 실제 화면과 다를 수 있습니다.")
 
-    parsed = _Page()
-    html = page.body.decode("utf-8", "replace")
-    parsed.feed(html)
-    detect_tech(page, html, report)
-    check_headers(page, parsed.csp, report)
-    check_https(page, report)
-    if page.url.startswith("https:") and parsed.insecure:
-        _add(report, "mixed-content", "medium", f"HTTP로 불러오는 자원 {len(parsed.insecure)}개", page.url,
-             "https:// 주소로 바꾸세요.", "CWE-319", parsed.insecure[0][:160])  # fmt: skip
-    for action in parsed.http_forms:
-        _add(report, "insecure-form", "high", "폼이 HTTP로 전송됨", page.url,
-             "action 주소를 https://로 바꾸세요.", "CWE-319", action[:160])  # fmt: skip
-    report.checked.append("보안 헤더, 쿠키, HTTPS 설정, 페이지 구조")
-    deps.check(find_libraries(page, parsed, report), db_path, report)
+    pages = [main]
+    for path in dict.fromkeys(paths):
+        time.sleep(DELAY)
+        # 앞의 /를 하나로 맞춰 '//다른사이트'가 다른 주소로 풀리지 않게 한다.
+        page_url = urljoin(main.url, "/" + path.lstrip("/"))
+        try:
+            page = fetch_page(page_url)
+        except (WebError, urllib.error.URLError) as exc:
+            report.errors.append(f"{path} 화면을 점검하지 못했습니다: {exc}")
+            continue
+        if page.url in [p.url for p in pages]:
+            report.notices.append(f"{path}는 {page.url}로 이동해 따로 점검하지 않았습니다.")
+            continue
+        if page.url != page_url:
+            report.notices.append(f"{path}는 {page.url}로 이동해 그 화면을 점검했습니다.")
+        pages.append(page)
+
+    found: dict[deps.Package, list[str]] = {}
+    seen: dict[str, str] = {}
+    for page in pages:
+        for package, places in check_page(page, report, seen).items():
+            found.setdefault(package, []).extend(places)
+    check_https(main, report)
+    report.checked.append(f"화면 {len(pages)}개의 보안 헤더, 쿠키, HTTPS 설정, 페이지 구조")
+    deps.check(found, db_path, report)
     if owned:
-        check_exposed(page, report)
+        check_exposed(main, report)
     else:
         report.notices.append("노출 파일(.env, .git 등) 확인은 본인 사이트일 때 --owned를 붙여 실행하세요.")
+    report.findings = _merge_pages(report.findings)
+    report.checked = list(dict.fromkeys(report.checked))
+    report.notices = list(dict.fromkeys(report.notices))
     report.sort()
     return report

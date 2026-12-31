@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import re
 
-from .code_js import strip_comments
+from .code_js import find, strip_comments
 
 RULES = {
     "eval": ("high", "코드 실행 함수에 변하는 값 전달", "고정된 분기나 안전한 해석기로 바꾸세요.", "CWE-95"),
     "shell": ("high", "셸 명령에 변하는 값 전달", "셸을 거치지 말고 인자를 따로 넘기세요.", "CWE-78"),
     "sql": ("high", "문자열 조립으로 만든 SQL", "준비된 문장(prepared statement)과 매개변수를 쓰세요.", "CWE-89"),
+    "sql-bound": ("medium", "SQL 일부를 변수로 조립 (값은 자리표시자로 전달)", "끼워 넣는 열·표 이름이 정해진 목록에서만 오는지 확인하세요.", "CWE-89"),
     "include": ("high", "외부 입력으로 파일 포함", "허용 목록에 있는 파일만 포함하세요.", "CWE-98"),
     "html": ("medium", "변하는 값을 HTML로 그대로 출력 (XSS 의심)", "출력 전에 HTML 이스케이프를 적용하세요.", "CWE-79"),
     "deserialize": ("medium", "안전하지 않은 역직렬화", "외부 입력이라면 JSON 등 안전한 형식을 쓰세요.", "CWE-502"),
@@ -89,6 +90,7 @@ SUFFIXES = {
     ".php": "PHP", ".phtml": "PHP", ".java": "Java", ".jsp": "Java", ".kt": "Kotlin", ".kts": "Kotlin",
     ".go": "Go", ".rb": "Ruby", ".erb": "Ruby", ".rake": "Ruby", ".cs": "C#", ".cshtml": "C#", ".razor": "C#",
 }  # fmt: skip
+_SQL_STYLE = {"PHP": "php", "Java": "none", "Kotlin": "kotlin", "Go": "percent", "Ruby": "ruby", "C#": "csharp"}
 # HTML과 섞어 쓰는 파일. 안에 든 <script>는 JavaScript 규칙으로도 본다.
 TEMPLATES = {".php", ".phtml", ".jsp", ".erb", ".cshtml", ".razor"}
 
@@ -103,5 +105,4 @@ def scan(text: str, language: str) -> list[tuple[str, int]]:
         code = _strip_hash_comments(text)
     else:
         code = strip_comments(_strip_hash_comments(text) if language == "PHP" else text)
-    hits = {(rule, code.count("\n", 0, m.start()) + 1) for rule, p in _LANGS[language] for m in p.finditer(code)}
-    return sorted(hits, key=lambda h: h[1])
+    return find(code, _LANGS[language], _SQL_STYLE[language])

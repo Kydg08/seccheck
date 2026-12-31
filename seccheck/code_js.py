@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import re
 
+from . import sqlparts
+
 RULES = {
     "eval": ("high", "eval/new Function에 변하는 값 전달", "JSON.parse나 명시적 분기로 바꾸세요.", "CWE-95"),
     "shell": ("high", "셸 명령에 변하는 값 전달", "execFile/spawn에 인자를 배열로 넘기세요.", "CWE-78"),
     "sql": ("high", "문자열 조립으로 만든 SQL", "자리표시자(?, $1)와 매개변수를 쓰세요.", "CWE-89"),
+    "sql-bound": ("medium", "SQL 일부를 변수로 조립 (값은 자리표시자로 전달)", "끼워 넣는 열·표 이름이 정해진 목록에서만 오는지 확인하세요.", "CWE-89"),
     "html": ("medium", "변하는 값을 HTML로 삽입 (XSS 의심)", "textContent를 쓰거나 DOMPurify로 정화하세요.", "CWE-79"),
     "tls": ("high", "TLS 인증서 검증 끔", "인증서 검증을 다시 켜세요.", "CWE-295"),
     "cors": ("medium", "모든 출처에 CORS 허용", "허용할 출처를 명시하세요.", "CWE-942"),
@@ -82,5 +85,15 @@ def script_only(html: str) -> str:
 
 def scan(text: str) -> list[tuple[str, int]]:
     code = strip_comments(text)
-    hits = {(rule, code.count("\n", 0, m.start()) + 1) for rule, p in _PATTERNS for m in p.finditer(code)}
+    return find(code, _PATTERNS, "js")
+
+
+def find(code: str, patterns: list, style: str) -> list[tuple[str, int]]:
+    hits = set()
+    for rule, pattern in patterns:
+        for m in pattern.finditer(code):
+            name = sqlparts.grade(code, m.start(), style) if rule == "sql" else rule
+            hits.add((name, code.count("\n", 0, m.start()) + 1))
+    # 같은 줄이 두 패턴에 걸려 판정이 갈리면 위험한 쪽만 남긴다.
+    hits -= {("sql-bound", line) for rule, line in hits if rule == "sql"}
     return sorted(hits, key=lambda h: h[1])

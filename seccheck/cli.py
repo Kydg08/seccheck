@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -36,7 +37,8 @@ def _parser() -> argparse.ArgumentParser:
     code.add_argument("--no-deps", action="store_true", help="의존성 검사 건너뛰기")
     site = sub.add_parser("web", parents=[out], help="웹사이트 수동 점검")
     site.add_argument("urls", nargs="*", metavar="주소")
-    site.add_argument("--list", type=Path, metavar="파일", help="한 줄에 주소 하나씩 적은 목록 파일")
+    site.add_argument("--list", type=Path, metavar="파일", help="한 줄에 주소 하나씩 적은 목록 파일. 주소 뒤에 /admin.html 처럼 화면을 더 적을 수 있음")
+    site.add_argument("--path", action="append", default=[], metavar="경로", help="함께 점검할 다른 화면 (예: /admin.html). 여러 번 쓸 수 있음")
     site.add_argument("--owned", action="store_true", help="본인 사이트일 때만: 노출 파일까지 확인")
     return parser
 
@@ -49,9 +51,10 @@ def exit_code(reports: list[Report], fail_on: str) -> int:
     return 2 if any(r.errors for r in reports) else 0
 
 
-def _read_list(path: Path) -> list[str]:
-    lines = (line.split("#")[0].strip() for line in path.read_text(encoding="utf-8-sig").splitlines())
-    return [line for line in lines if line]
+def _read_list(path: Path) -> list[tuple[str, list[str]]]:
+    """'주소 /경로1 /경로2  # 메모' 형식의 줄을 읽는다."""
+    lines = (re.sub(r"(^|\s)#.*", "", line).split() for line in path.read_text(encoding="utf-8-sig").splitlines())
+    return [(words[0], words[1:]) for words in lines if words]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -69,10 +72,10 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError(f"폴더가 아닙니다: {path}")
             results = [source.scan(p, args.db, with_deps=not args.no_deps) for p in args.paths]
         else:
-            urls = args.urls + (_read_list(args.list) if args.list else [])
-            if not urls:
+            sites = [(url, []) for url in args.urls] + (_read_list(args.list) if args.list else [])
+            if not sites:
                 raise ValueError("점검할 주소를 입력하거나 --list로 목록 파일을 지정하세요.")
-            results = web.scan_many(urls, args.db, owned=args.owned)
+            results = web.scan_many([(url, paths + args.path) for url, paths in sites], args.db, owned=args.owned)
         for path, render in ((args.json, output.to_json), (args.html, output.to_html)):
             if path:
                 path.write_text(render(results), encoding="utf-8")

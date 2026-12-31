@@ -7,7 +7,7 @@ import re
 from collections import Counter
 from pathlib import Path
 
-from . import code_js, code_multi, code_py, deps, secrets
+from . import code_js, code_multi, code_py, deps, gitindex, secrets
 from .model import Finding, Report
 
 SKIP_DIRS = {
@@ -114,6 +114,19 @@ def _env_ignored(env_file: Path, root: Path) -> bool:
         folder = folder.parent
 
 
+def _env_tracked(env_file: Path, root: Path) -> bool | None:
+    """Git에 올라가 있으면 True. 저장소 정보를 읽을 수 없으면 None."""
+    folder = env_file.parent
+    while True:
+        git_dir = folder / ".git"
+        if git_dir.exists() or git_dir.is_symlink():
+            tracked = gitindex.tracked_files(git_dir)
+            return None if tracked is None else env_file.relative_to(folder).as_posix() in tracked
+        if folder == root:
+            return None
+        folder = folder.parent
+
+
 def scan(root: Path, db_path: Path, with_deps: bool = True) -> Report:
     root = root.resolve()
     report = Report(target=str(root))
@@ -143,7 +156,18 @@ def scan(root: Path, db_path: Path, with_deps: bool = True) -> Report:
         texts += 1
 
         if path.name.startswith(".env") and not re.search(r"(example|sample|template|dist)$", path.name):
-            if not _env_ignored(path, root):
+            tracked = _env_tracked(path, root)
+            if tracked is None:
+                report.notices.append(f"{rel}: 폴더 안에서 Git 정보를 읽을 수 없어 이미 커밋된 파일인지 확인하지 못했습니다.")
+            if tracked:
+                report.findings.append(
+                    Finding(
+                        "secret", "env-tracked", "high", ".env 파일이 Git에 올라가 있음", rel, "",
+                        "안의 키를 모두 새로 발급하고 'git rm --cached'로 추적을 끊으세요. "
+                        ".gitignore에 적는 것만으로는 빠지지 않습니다.", "CWE-538", confirmed=True,
+                    )
+                )  # fmt: skip
+            elif not _env_ignored(path, root):
                 report.findings.append(
                     Finding(
                         "secret", "env-not-ignored", "medium", ".env 파일이 .gitignore에 없음", rel, "",

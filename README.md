@@ -24,6 +24,9 @@ python -m seccheck code ./프로젝트1 ./프로젝트2
 python -m seccheck web 사이트1.example 사이트2.example
 python -m seccheck web --list sites.txt      # 한 줄에 주소 하나, # 뒤는 메모
 
+# 첫 화면 말고 다른 화면도 함께 점검
+python -m seccheck web 사이트1.example --path /admin.html --path /login
+
 # 본인 사이트라면 노출된 파일(.env, .git 등)까지 확인
 python -m seccheck web https://내사이트.example --owned
 
@@ -39,7 +42,7 @@ python -m seccheck code ./내프로젝트 --html report.html --json report.json
 |---|---|---|
 | 의존성 | 설치된 라이브러리 버전을 OSV 취약점 DB(CVE, GHSA, 악성 패키지)와 Packagist 권고 목록에 대조 | 확인됨 |
 | 코드 | SQL 삽입, 명령 삽입, XSS, 안전하지 않은 역직렬화, TLS 검증 끔 등 | 의심, 사람이 확인 |
-| 비밀키 | AWS, GitHub, Stripe 등의 키와 비밀번호 (값은 가려서 표시) | 의심, 사람이 확인 |
+| 비밀키 | AWS, GitHub, Stripe, 디스코드, 구글 로그인, Supabase 등의 키와 비밀번호 (값은 가려서 표시) | 의심, 사람이 확인 |
 | 웹 | 보안 헤더, 쿠키, HTTPS, 인증서, 오래된 JS 라이브러리. 사이트가 쓰는 기술(WordPress, Laravel, Django 등) 표시 | 확인됨 |
 
 ### 언어별 지원 범위
@@ -86,7 +89,8 @@ python -m seccheck code ./내프로젝트 --html report.html --json report.json
 매주 월요일 새벽(한국 시간)에 사이트를 자동으로 점검합니다. 켜려면 한 번만 설정하면 됩니다.
 
 1. 저장소의 **Settings → Secrets and variables → Actions → New repository secret**
-2. Name은 `SITES`, Secret에는 점검할 주소를 한 줄에 하나씩 입력
+2. Name은 `SITES`, Secret에는 점검할 주소를 한 줄에 하나씩 입력.
+   다른 화면도 보려면 `사이트1.example /admin.html /login`처럼 뒤에 경로를 적습니다.
 3. **Actions → 정기 보안 점검 → Run workflow**로 바로 실행해 확인
 
 - `높음` 이상이 나오거나 검사가 불완전하면 실행이 실패로 표시됩니다.
@@ -94,11 +98,20 @@ python -m seccheck code ./내프로젝트 --html report.html --json report.json
   비공개 저장소에서는 전체 보고서(`seccheck-report`)도 첨부됩니다.
 - 60일 동안 저장소에 활동이 없으면 GitHub가 공개 저장소의 정기 실행을 끕니다. Actions 탭에서 다시 켤 수 있습니다.
 
+## 심각도를 정하는 기준
+
+- **SQL**: 값을 문자열에 직접 넣으면 `높음`. 값은 `?` 같은 자리표시자로 넘기고 열·표 이름만 끼워 넣으면 `보통`입니다.
+- **보안 헤더**: 있는지뿐 아니라 값도 봅니다. (`max-age=0`인 HSTS, `'unsafe-inline'`을 허용한 CSP 등)
+- **내부망 주소**(192.168.x.x, localhost 등)는 HTTPS가 없어도 문제로 세지 않고 알리기만 합니다.
+- **`.env`**: `.gitignore`에 적혀 있어도 이미 Git에 올라가 있으면 `높음`입니다.
+- 연결 실패나 502·503·504는 한 번 더 시도하고, 그래도 안 되면 확인 실패로 적습니다.
+
 ## 한계
 
 - "발견된 문제 없음"은 **검사한 범위**에서 없다는 뜻입니다. 로그인·권한 같은 업무 로직의 결함은 찾지 못합니다.
 - 코드 규칙은 한 파일 안의 패턴만 봅니다. 여러 함수를 거치는 데이터 흐름은 추적하지 않습니다.
 - 버전이 고정되지 않은 의존성(`^1.2.0`, `>=3`)은 대조할 수 없습니다. 잠금 파일이 필요합니다.
+- `.env`는 지금 Git에 올라가 있는지만 봅니다. 예전에 커밋했다가 지운 기록은 찾지 못합니다.
 - WordPress 본체와 플러그인의 취약점은 DB에 없어 대조하지 못합니다. (사용 여부만 표시)
 - `pom.xml`과 `build.gradle`에는 직접 의존성만 있어 간접 의존성은 빠집니다. `gradle.lockfile`이 있으면 모두 봅니다.
 - 버전 번호가 없는 `script`나 번들에 합쳐진 라이브러리는 웹 점검으로 알 수 없습니다.
@@ -109,7 +122,7 @@ python -m seccheck code ./내프로젝트 --html report.html --json report.json
 
 ### 현재 상태 (2026-12-31)
 
-v0.2.0 완성 (여러 언어, 여러 사이트 지원). 테스트 39개 모두 통과.
+v0.3.0 완성 (점검 정확도 개선 8건). 테스트 47개 모두 통과.
 
 ```bash
 python -m unittest discover -s tests   # 인터넷과 실제 DB 없이 몇 초 안에 끝남
@@ -126,6 +139,8 @@ python -m unittest discover -s tests   # 인터넷과 실제 DB 없이 몇 초 �
 | `seccheck/versions.py` | 취약 범위 판정, semver와 PEP 440 비교, 생태계 등록표(`VERSION_KEYS`) |
 | `seccheck/version_order.py` | Maven, RubyGems, Composer, NuGet 버전 비교 |
 | `seccheck/code_py.py`, `code_js.py`, `code_multi.py` | 언어별 코드 규칙 (`RULES`에 설명, 아래에 탐지 로직) |
+| `seccheck/sqlparts.py` | 조립한 SQL에 값이 직접 들어갔는지 판정 |
+| `seccheck/gitindex.py` | git을 실행하지 않고 `.git/index`에서 추적 파일 읽기 |
 | `seccheck/secrets.py` | 비밀키 패턴 |
 | `seccheck/web.py` | 웹사이트 수동 점검 |
 | `seccheck/report.py` | 터미널·JSON·HTML 출력 |

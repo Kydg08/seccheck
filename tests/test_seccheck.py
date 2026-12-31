@@ -1,7 +1,10 @@
 import contextlib
+import base64
+import email.message
 import hashlib
 import io
 import json
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -394,6 +397,45 @@ class CodeRules(unittest.TestCase):
         for language, text in cases:
             self.assertEqual(code_multi.scan(text, language), [], f"{language}: {text}")
 
+    def test_sql_with_bound_values_is_medium(self):
+        js = lambda t: [r for r, _ in code_js.scan(t)]  # noqa: E731
+        py = lambda t: [r for r, _ in code_py.scan(t)]  # noqa: E731
+        other = lambda lang: lambda t: [r for r, _ in code_multi.scan(t, lang)]  # noqa: E731
+        bound = [
+            (js, "db.query(`UPDATE t SET ${cols.join(', ')} WHERE id = ?`, [...vals, id])"),
+            (js, "db.query(`SELECT * FROM t WHERE id IN (${ids.map(() => '?').join(',')})`, ids)"),
+            (js, "db.query(`SELECT * FROM ${table} WHERE id = $1`, [id])"),
+            (js, "db.query('SELECT * FROM ' + table + ' WHERE id = ?', [id])"),
+            (py, "cur.execute(f'SELECT * FROM {table} WHERE id = ?', (x,))"),
+            (py, "cur.execute(f'SELECT * FROM t WHERE id IN ({placeholders})', ids)"),
+            (py, "q = 'UPDATE t SET {} WHERE id = ?'.format(cols)\ncur.execute(q, v)"),
+            (other("Java"), 'st.executeQuery("SELECT * FROM " + table + " WHERE id = ?");'),
+            (other("Go"), 'db.Query(fmt.Sprintf("SELECT * FROM %s WHERE id = ?", table), id)'),
+            (other("PHP"), '$q = "UPDATE t SET $cols WHERE id = ?";'),
+            (other("Ruby"), 'User.where("#{column} = ?", x)'),
+            (other("C#"), 'new SqlCommand($"SELECT * FROM {table} WHERE id = @id", c);'),
+        ]
+        direct = [
+            (js, "db.query(`SELECT * FROM t WHERE id = ? AND name = '${name}'`, [id])"),
+            (js, "db.query('SELECT * FROM t WHERE a = ? AND id = ' + id, [a])"),
+            (js, "db.query(`SELECT * FROM t WHERE id IN (${ids.join(',')}) AND a = ?`, [a])"),
+            (js, "db.query(`SELECT * FROM t WHERE id = ${id ? id : 0}`)"),
+            (js, "db.query(`SELECT * FROM ${table}`)"),
+            (js, "db.query(`SELECT * FROM t WHERE a = ? LIMIT ${n}`, [a])"),
+            (py, "cur.execute(f'SELECT * FROM t WHERE a = ? AND id = {x}', (a,))"),
+            (py, "cur.execute('SELECT * FROM t WHERE a = ? AND id = %s' % x, (a,))"),
+            (other("Java"), 'st.executeQuery("SELECT * FROM t WHERE a = ? AND id = " + id);'),
+            (other("Go"), 'db.Query(fmt.Sprintf("SELECT * FROM t WHERE a = ? AND id = %s", id), a)'),
+            (other("PHP"), '$q = "SELECT * FROM t WHERE a = ? AND id = $id";'),
+            (other("Ruby"), 'User.where("a = ? AND name = \'#{n}\'", a)'),
+            (other("C#"), 'new SqlCommand($"SELECT * FROM t WHERE a = @a AND id = {id}", c);'),
+        ]
+        for expected, cases in (("sql-bound", bound), ("sql", direct)):
+            for scan, text in cases:
+                self.assertEqual(scan(text), [expected], text)
+        self.assertEqual(code_js.RULES["sql-bound"][0], "medium")
+        self.assertEqual(code_js.RULES["sql"][0], "high")
+
     def test_line_numbers(self):
         self.assertEqual(code_js.scan("/* a\n b */\nconst u = 'http://x'; eval(y)"), [("eval", 3)])
         html = "<p>eval(x)</p>\n<script src='a.js'></script>\n<script>\nel.innerHTML = x;\n</script>"
@@ -408,6 +450,26 @@ class Secrets(unittest.TestCase):
         self.assertEqual(len(secrets.scan("db_password = 'hunter2hunter2'")), 1)
         self.assertNotIn("hunter2", str(secrets.scan("db_password = 'hunter2hunter2'")))
         self.assertEqual(len(secrets.scan("postgres://u:s3cretpw@db.internal/x")), 1)
+
+    def test_discord_google_supabase(self):
+        def jwt(role):
+            body = base64.urlsafe_b64encode(json.dumps({"iss": "supabase", "role": role}).encode()).decode().rstrip("=")
+            return "eyJ" + "hbGciOiJIUzI1NiJ9." + body + "." + "s" * 43
+
+        cases = {
+            "디스코드 봇 토큰": "M" + "T" * 25 + "." + "Gabcde" + "." + "x" * 38,
+            "구글 로그인 Client Secret": "GOCSPX" + "-" + "a" * 28,
+            "Supabase 비밀 키": "sb_" + "secret_" + "a1" * 15,
+            "Supabase 비밀 키(service_role)": jwt("service_role"),
+        }
+        for kind, value in cases.items():
+            for line in (f"const k = '{value}'", f"KEY={value}"):
+                ((found, severity, _, masked),) = secrets.scan(line)
+                self.assertEqual((found, severity), (kind, "critical"))
+                self.assertNotIn(value, masked)
+        # 브라우저에 공개해도 되는 키는 잡지 않는다.
+        self.assertEqual(secrets.scan(f"const k = '{jwt('anon')}'"), [])
+        self.assertEqual(secrets.scan("const k = 'sb_publishable_" + "a1" * 15 + "'"), [])
 
     def test_ignored(self):
         for text in ("password = 'changeme123'", "secret = os.environ['X']", "const password = 'passwordField'",
@@ -479,6 +541,26 @@ class SourceScan(Base):
         self.write(".gitignore", ".env*\n")
         self.assertEqual(self.scan().findings, [])
 
+    def test_committed_env_is_found_even_if_ignored(self):
+        def git(*args):
+            subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True)
+
+        self.write("app/.env", "API_KEY=abc")
+        self.write("app/.env.local", "API_KEY=abc")
+        for i in range(9):
+            self.write(f"app/{'n' * i}.txt", "x")
+        self.assertTrue(any("이미 커밋된" in n for n in self.scan().notices))  # Git 정보가 없으면 모른다고 알린다
+        git("init", "-q")
+        git("add", ".")
+        git("rm", "-q", "--cached", "app/.env.local")
+        self.write(".gitignore", ".env*\n")
+        for version in ("2", "4"):
+            git("update-index", "--index-version", version)
+            found = [(f.rule, f.severity, f.location) for f in self.scan().findings]
+            self.assertEqual(found, [("env-tracked", "high", "app/.env")], version)
+        git("rm", "-q", "--cached", "app/.env")
+        self.assertEqual(self.scan().findings, [])
+
     def test_reports_escape_content(self):
         self.write("a.js", "el.innerHTML = '<script>alert(1)</script>' + x; // \x1b[31m\n")
         result = self.scan()
@@ -497,6 +579,7 @@ class SourceScan(Base):
 class Site(BaseHTTPRequestHandler):
     log: list = []
     secure = False
+    fail: dict = {}  # {경로: 앞으로 실패할 횟수}
 
     def version_string(self):
         return "test"
@@ -504,6 +587,11 @@ class Site(BaseHTTPRequestHandler):
     def do_GET(self):
         self.log.append((self.command, self.path))
         body, headers = b"<html>soft 404</html>", {}
+        if self.fail.get(self.path, 0) > 0:
+            self.fail[self.path] -= 1
+            self.send_response(503)
+            self.end_headers()
+            return
         if self.path == "/away":
             self.send_response(302)
             self.send_header("Location", "http://other.example/")
@@ -513,7 +601,7 @@ class Site(BaseHTTPRequestHandler):
             body = b'<script src="/js/app.js"></script><script src="https://code.jquery.com/jquery-3.4.1.min.js"></script>'
             headers = {"Set-Cookie": "sessionid=1; Path=/", "X-Powered-By": "PHP/7.4.1"}
             if self.secure:
-                headers = {"Content-Security-Policy": "frame-ancestors 'none'", "X-Content-Type-Options": "nosniff",
+                headers = {"Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'", "X-Content-Type-Options": "nosniff",
                            "Referrer-Policy": "no-referrer", "Set-Cookie": "a=1; Secure; HttpOnly; SameSite=Lax"}  # fmt: skip
                 body = b"<p>ok</p>"
         elif self.path == "/js/app.js":
@@ -533,20 +621,21 @@ class Site(BaseHTTPRequestHandler):
 class WebScan(Base):
     def setUp(self):
         super().setUp()
-        Site.log, Site.secure = [], False
+        Site.log, Site.secure, Site.fail = [], False, {}
         server = HTTPServer(("127.0.0.1", 0), Site)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         self.url = f"http://127.0.0.1:{server.server_port}"
-        patch = mock.patch.object(web, "DELAY", 0)
-        patch.start()
-        self.addCleanup(patch.stop)
+        for name in ("DELAY", "RETRY_DELAY"):
+            patch = mock.patch.object(web, name, 0)
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def test_passive(self):
         result = web.scan(self.url + "/", self.db)
         rules = {f.rule for f in result.findings}
-        self.assertEqual(rules, {"no-https", "csp", "clickjacking", "nosniff", "referrer", "version-disclosure",
+        self.assertEqual(rules, {"csp", "clickjacking", "nosniff", "referrer", "version-disclosure",
                                  "cookie", "sri", "known-vulnerability"})  # fmt: skip
         titles = " ".join(f.title for f in result.findings)
         self.assertIn("jquery 3.4.1", titles)
@@ -561,7 +650,65 @@ class WebScan(Base):
 
     def test_secure_site(self):
         Site.secure = True
-        self.assertEqual([f.rule for f in web.scan(self.url, self.db, owned=True).findings], ["no-https"])
+        self.assertEqual([f.rule for f in web.scan(self.url, self.db, owned=True).findings], [])
+
+    def test_failed_checks_are_not_counted(self):
+        Site.fail = {"/.env": 9}
+        result = web.scan(self.url, self.db, owned=True)
+        total = len(web.EXPOSED)
+        self.assertIn(f"민감한 경로 {total}개 중 {total - 1}개의 노출 여부 확인 (1개는 확인 실패)", result.checked)
+        self.assertTrue(any("/.env" in e for e in result.errors))
+
+    def test_retries_once(self):
+        Site.fail = {"/": 1}
+        self.assertEqual(web.scan(self.url + "/", self.db).errors, [])
+        self.assertEqual(Site.log.count(("GET", "/")), 2)
+        with mock.patch.object(web, "_get_once", side_effect=web.WebError("x")) as once, self.assertRaises(web.WebError):
+            web.get(self.url)
+        self.assertEqual(once.call_count, 2)
+
+    def test_extra_pages(self):
+        result = web.scan(self.url + "/", self.db, paths=["/admin.html", "admin.html", "/away", "//evil.example/x"])
+        self.assertIn(("GET", "/admin.html"), Site.log)
+        self.assertIn(("GET", "/evil.example/x"), Site.log)
+        (csp,) = [f for f in result.findings if f.rule == "csp"]  # 화면마다 반복하지 않는다
+        self.assertIn("/admin.html", csp.location)
+        self.assertEqual(len(result.errors), 1)
+        self.assertIn("/away", result.errors[0])
+        self.assertTrue(any(c.startswith("화면 3개") for c in result.checked))
+        listing = self.tmp / "s.txt"
+        listing.write_text("a.example /admin.html /x#y  # 메모\n")
+        self.assertEqual(cli._read_list(listing), [("a.example", ["/admin.html", "/x#y"])])
+
+    def test_local_address_without_https_is_only_a_notice(self):
+        result = web.scan(self.url, self.db)
+        self.assertNotIn("no-https", {f.rule for f in result.findings})
+        self.assertTrue(any("내부망" in n for n in result.notices))
+        for host, local in {"192.168.0.10": True, "10.0.0.1": True, "nas.local": True, "localhost": True, "[::1]": True,
+                            "example.com": False, "8.8.8.8": False, "172.32.0.1": False}.items():  # fmt: skip
+            self.assertEqual(web._is_local(f"http://{host}/"), local, host)
+
+    def header_rules(self, **headers):
+        message = email.message.Message()
+        strong = {"Strict-Transport-Security": "max-age=31536000", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer",
+                  "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'self'"}  # fmt: skip
+        for name, value in {**strong, **{k.replace("_", "-"): v for k, v in headers.items()}}.items():
+            message[name] = value
+        result = report.Report("t")
+        web.check_headers(web.Response("https://a.example/", 200, message, b""), "", result)
+        return [(f.rule, f.severity) for f in result.findings]
+
+    def test_weak_header_values(self):
+        self.assertEqual(self.header_rules(), [])
+        self.assertEqual(self.header_rules(Strict_Transport_Security="max-age=0; includeSubDomains"), [("hsts", "medium")])
+        self.assertEqual(self.header_rules(Strict_Transport_Security="max-age=300"), [("hsts", "low")])
+        self.assertEqual(self.header_rules(X_Frame_Options="ALLOWALL"), [("clickjacking", "medium")])
+        self.assertEqual(self.header_rules(Referrer_Policy="unsafe-url"), [("referrer", "low")])
+        for csp in ("img-src 'self'", "script-src 'self' 'unsafe-inline'", "default-src *"):
+            self.assertEqual(self.header_rules(Content_Security_Policy=csp), [("csp-weak", "low")], csp)
+        for csp in ("script-src 'nonce-abc' 'unsafe-inline'", "default-src 'none'; style-src 'unsafe-inline'"):
+            self.assertEqual(self.header_rules(Content_Security_Policy=csp), [], csp)
+        self.assertEqual(self.header_rules(Content_Security_Policy="default-src 'self'; frame-ancestors *"), [("clickjacking", "medium")])
 
     def test_many_sites(self):
         listing = self.tmp / "sites.txt"
@@ -569,7 +716,7 @@ class WebScan(Base):
         out = self.tmp / "r.json"
         with contextlib.redirect_stdout(io.StringIO()) as text:
             code = cli.main(["--db", str(self.db), "web", "--list", str(listing), "--json", str(out), "--html", str(self.tmp / "r.html")])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)  # 높음은 없지만 한 곳을 점검하지 못했다
         data = json.loads(out.read_text())
         # 중복은 한 번만, 한 곳이 실패해도 나머지는 점검한다.
         self.assertEqual([r["target"] for r in data["reports"]], [self.url + "/", self.url + "/away"])
